@@ -1,0 +1,198 @@
+from pathlib import Path
+from io import BytesIO
+import zipfile
+import json
+import pandas as pd
+import numpy as np
+import streamlit as st
+import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+ROOT = Path(__file__).resolve().parent
+STOCKS = {'2330.TW':'台積電','2317.TW':'鴻海','2454.TW':'聯發科'}
+MODELS = ['Majority','Persistence','RF','XGBoost','LogisticRegression','HistGradientBoosting','CAEP']
+LABEL = {'Majority':'多數類別基準','Persistence':'方向延續基準','RF':'Random Forest','XGBoost':'XGBoost','LogisticRegression':'Logistic Regression','HistGradientBoosting':'HistGradientBoosting','CAEP':'CAEP','PricePersistence':'當日股價基準','V1_DirectPrice_RF':'V1 直接股價迴歸','V2_Return_RF':'V2 報酬率迴歸'}
+METRICS = ['Accuracy','BalancedAccuracy','Precision','RecallUp','RecallNonUp','F1Up','MacroF1','ROC_AUC']
+NAMES = {'Accuracy':'準確率','BalancedAccuracy':'平衡準確率','Precision':'精確率','RecallUp':'上漲召回率','RecallNonUp':'非漲召回率','F1Up':'上漲 F1','MacroF1':'宏平均 F1','ROC_AUC':'ROC-AUC','Coverage':'型樣覆蓋率','FallbackTieRate':'回退／平手比例'}
+FEATURES = {
+'RSI14':('14 日相對強弱指標',r'100-100/(1+\overline G_{14}/(\overline L_{14}+10^{-10}))'), 'Return1':('一日報酬率',r'C_t/C_{t-1}-1'), 'Return5':('五日報酬率',r'C_t/C_{t-5}-1'), 'VolumeRatio':('成交量比例',r'V_t/MA_5(V)'), 'Close_MA5':('股價相對五日均線',r'C_t/MA_5-1'), 'Close_MA20':('股價相對二十日均線',r'C_t/MA_{20}-1'), 'MA5_MA20':('均線相對差異',r'MA_5/MA_{20}-1'), 'DailyRange':('日內振幅',r'(H_t-L_t)/C_t'), 'Return3':('三日報酬率',r'C_t/C_{t-3}-1'), 'Return10':('十日報酬率',r'C_t/C_{t-10}-1'), 'Volatility5':('五日波動率',r'std(r_{1,t-4:t})'), 'Volatility20':('二十日波動率',r'std(r_{1,t-19:t})'), 'MA20Slope5':('二十日均線五日變化率',r'MA_{20,t}/MA_{20,t-5}-1'), 'RSIChange3':('RSI 三日變化',r'RSI_t-RSI_{t-3}'), 'TWII_Return1':('大盤一日報酬率',r'I_t/I_{t-1}-1'), 'TWII_Return5':('大盤五日報酬率',r'I_t/I_{t-5}-1'), 'TWII_MA20_Diff':('大盤相對二十日均線',r'I_t/MA_{20}(I)-1'), 'TWII_Volatility10':('大盤十日波動率',r'std(r^I_{1,t-9:t})'), 'RelativeReturn1':('個股相對大盤報酬率',r'r_{1,t}-r^I_{1,t}')}
+
+class Archive:
+    def __init__(self, source):
+        self.zip = zipfile.ZipFile(source)
+        items = self.zip.infolist()
+        if len(items)>1500 or sum(i.file_size for i in items)>100*1024*1024: raise ValueError('ZIP 超出檔案數量或解壓大小限制')
+        # 只在記憶體讀取白名單檔名，不寫出上傳檔案。
+        self.names = set(self.zip.namelist())
+    def csv(self, name):
+        if name not in self.names: return None
+        try: return pd.read_csv(self.zip.open(name))
+        except pd.errors.EmptyDataError: return pd.DataFrame()
+    def js(self, name):
+        return json.loads(self.zip.read(name)) if name in self.names else {}
+    def has(self, name): return name in self.names
+
+def subset(d,t,h,n=None):
+    m = (d.Ticker==t)&(d.Horizon==h)
+    if n is not None: m &= d.Features==n
+    return d.loc[m].copy()
+
+def show_pct(df, cols=METRICS):
+    d=df.copy()
+    for c in cols:
+        if c in d: d[c]=d[c].map(lambda v: '—' if pd.isna(v) else f'{v*100:.2f}%')
+    if 'Model' in d: d['Model']=d.Model.map(lambda v: LABEL.get(v,v))
+    st.dataframe(d, hide_index=True, use_container_width=True)
+
+def download_csv(d, name):
+    st.download_button('下載目前表格 CSV', d.to_csv(index=False).encode('utf-8-sig'), file_name=name, mime='text/csv')
+
+def figure(fig):
+    fig.update_layout(margin=dict(l=12,r=12,t=35,b=12),legend_title_text='')
+    st.plotly_chart(fig,use_container_width=True)
+
+def direction(v): return '上漲' if int(v)==1 else '非漲（含平盤）'
+
+def fmt(v): return '—' if pd.isna(v) else f'{v:.4f}'
+
+def no_detail(): st.info('請在左側上傳你的完整 Colab 結果 ZIP，以開啟歷史行情、逐日預測與詳細解釋。公開版不內含原始日線。')
+
+st.set_page_config(page_title='台股預測與型樣挖掘',page_icon='📊',layout='wide')
+st.title('台股趨勢預測與新興型樣挖掘')
+st.caption('大數據分析期末專題 · V7.4.1｜研究展示版 · Yahoo Finance / CAEP / Machine Learning')
+st.sidebar.header('研究控制台')
+upload = st.sidebar.file_uploader('完整 Colab 實驗結果 ZIP（選填）', type=['zip'], help='只在目前工作階段讀取，不寫入 GitHub。請勿上傳敏感資料。')
+try:
+    a=Archive(BytesIO(upload.getvalue()) if upload else ROOT/'research_summary.zip')
+    status=a.js('status.json'); env=a.js('environment.json')
+    cls=a.csv('all_classification_metrics.csv'); reg=a.csv('all_regression_metrics.csv'); avg=a.csv('classification_mean_by_stock.csv')
+    if cls is None or reg is None or avg is None or not status.get('complete') or status.get('demo') or status.get('fast'): raise ValueError('非完整正式研究結果 ZIP')
+    if len(cls)!=126 or len(reg)!=18: raise ValueError('正式結果筆數不符合 V7.4.1')
+except Exception as e:
+    st.error(f'無法讀取資料：{e}'); st.stop()
+full=bool(upload)
+fc=a.csv('all_future_classification.csv'); fr=a.csv('all_future_regression.csv')
+asof=str(fc.AsOf.max()) if fc is not None else '2026-12-07'
+st.info(f'資料模式：{"上傳完整實驗" if full else "內建研究統計"}｜預測基準日 {asof}｜歷史研究快照，非即時行情或投資建議。')
+page=st.sidebar.radio('功能頁面',['研究總覽','股票技術分析','股價迴歸預測','漲跌分類預測','新興型樣挖掘','CAEP 解釋器','模型效能比較','研究原理與公式'])
+t=st.sidebar.selectbox('股票',list(STOCKS),format_func=lambda v:f'{STOCKS[v]} ({v})')
+h=st.sidebar.radio('預測天數',[1,5],format_func=lambda x:f'{x} 個交易日後',horizontal=True)
+n=st.sidebar.radio('特徵數量',[8,14,19],horizontal=True)
+base=f'{t}/H{h}_F{n}/'; rb=f'{t}/H{h}_regression/'
+cc=subset(cls,t,h,n); rr=subset(reg,t,h); ca=cc.loc[cc.Model=='CAEP'].iloc[0]
+st.sidebar.caption('上漲＝目標日收盤高於當日；非漲含平盤。')
+
+if page=='研究總覽':
+    k=st.columns(4)
+    for c,l,v in zip(k,['研究股票','分類評估','迴歸評估','預測期間'],[len(STOCKS),len(cls),len(reg),'1 / 5 日']): c.metric(l,v)
+    st.subheader('研究歷程與核心問題')
+    st.markdown('V1 直接股價 → V2 報酬率迴歸 → V3 14 特徵 → V4 19 特徵 → V5 預測時間 → V6 模型比較 → V7 CAEP 新興型樣挖掘。')
+    st.write('研究目標：檢驗歷史行情是否存在可解釋、具有辨識力的型樣，而非宣稱 AI 一定能預測市場。')
+    g=avg[avg.Horizon==h].copy(); g['BA (%)']=g.BalancedAccuracy*100; g['特徵']=g.Features.astype(str); g['模型']=g.Model.map(LABEL)
+    fig=px.bar(g,x='模型',y='BA (%)',color='特徵',barmode='group',title='三股等權平均平衡準確率'); fig.add_hline(y=50,line_dash='dash'); figure(fig)
+    st.subheader('CAEP 研究發現')
+    ca_all=cls[cls.Model=='CAEP']; zero=int((ca_all.Rules==0).sum()); st.write(f'{len(ca_all)} 組 CAEP 實驗中，{zero} 組最終模型沒有型樣。多數類別基準為 50% 平衡準確率（測試集兩類均存在）；不能只看一般準確率。')
+    st.caption('所有模型以同一批 Colab 結果為準；測試結果排名不代表未來最優模型。')
+    st.json({k:env.get(k) for k in ['python','pandas','numpy','sklearn','xgboost','auto_adjust','start','end_exclusive']},expanded=False)
+elif page=='股票技術分析':
+    st.subheader(f'{STOCKS[t]}｜歷史行情')
+    d=a.csv(f'{t}/features_and_labels.csv')
+    if d is None: no_detail()
+    else:
+        d=d.dropna(subset=['Close']); d['Date']=pd.to_datetime(d.Date)
+        days=st.slider('顯示最近交易日數',30,len(d),min(250,len(d))); d=d.tail(days)
+        fig=make_subplots(rows=3,cols=1,shared_xaxes=True,row_heights=[.6,.2,.2],vertical_spacing=.05)
+        fig.add_trace(go.Candlestick(x=d.Date,open=d.Open,high=d.High,low=d.Low,close=d.Close,name='K 線'),row=1,col=1)
+        for f in ['MA5','MA20']: fig.add_trace(go.Scatter(x=d.Date,y=d[f],name=f),row=1,col=1)
+        fig.add_trace(go.Bar(x=d.Date,y=d.Volume,name='成交量'),row=2,col=1)
+        fig.add_trace(go.Scatter(x=d.Date,y=d.RSI14,name='RSI14'),row=3,col=1); fig.add_hline(y=30,row=3,col=1,line_dash='dot'); fig.add_hline(y=70,row=3,col=1,line_dash='dot'); fig.update_layout(height=650,xaxis_rangeslider_visible=False); figure(fig)
+        st.write('最新有效資料日的特徵'); fs=env['features'][str(n)]; st.dataframe(d[['Date']+fs].tail(1).set_index('Date').T, use_container_width=True)
+        st.caption('原始 OHLC 未自動還原，除權息或拆股可能造成跳空。')
+elif page=='股價迴歸預測':
+    st.subheader(f'{STOCKS[t]}｜{h} 日股價迴歸')
+    st.caption('迴歸固定使用 V1 九項／V2 八項特徵，不受左側特徵切換影響。')
+    show_pct(rr,[]); fig=px.bar(rr.assign(模型=rr.Model.map(LABEL)),x='模型',y='MAE',title='平均絕對誤差（元）'); figure(fig)
+    st.latex(r'MAE=\frac1n\sum |y_i-\hat y_i|'); st.latex(r'\hat C_{t+h}=C_t(1+\hat r_{t,h})')
+    if fr is not None:
+        f=subset(fr,t,h); st.write('基準日的模型預測（不是即時報價）'); show_pct(f,['PredictedReturn'])
+    d=a.csv(rb+'price_predictions.csv')
+    if d is not None:
+        cols=[f'Close{h}','PricePersistence','V1_DirectPrice_RF','V2_Return_RF']; fig=px.line(d,x=f'Date{h}',y=cols,title='留出測試集：真實收盤與模型預測'); figure(fig)
+    else: no_detail()
+elif page=='漲跌分類預測':
+    st.subheader(f'{STOCKS[t]}｜{n} 特徵・{h} 日分類')
+    m=st.selectbox('分類模型',MODELS,format_func=lambda v:LABEL[v]); r=cc[cc.Model==m].iloc[0]
+    k=st.columns(3)
+    for c,f in zip(k,['Accuracy','BalancedAccuracy','F1Up']): c.metric(NAMES[f],f'{r[f]*100:.2f}%')
+    st.caption(f'留出測試集 N={int(r.N)}，並非基準日未來預測的成功機率。')
+    if fc is not None:
+        f=subset(fc,t,h,n); f=f[f.Model==m]
+        if not f.empty:
+            x=f.iloc[0]; st.write(f'基準日 {x.AsOf} 的預測：**{direction(x.Prediction)}**'); st.write('模型分數：',fmt(x.Score)); st.caption('CAEP 分數為正規化類別分數之差，不是機率。其他模型分數也不能一律解釋為已校準機率。')
+        else: st.caption('基準模型未輸出獨立最新預測。')
+    else: no_detail()
+    d=a.csv(base+'predictions.csv')
+    if d is not None:
+        st.write('逐筆留出測試結果'); p=d[['FeatureDate',f'Date{h}',f'Up{h}',m]].copy(); p['Correct']=p[f'Up{h}']==p[m]; st.dataframe(p,hide_index=True,use_container_width=True); download_csv(p,'classification_predictions.csv')
+    show_pct(cc[['Model']+METRICS+['N']])
+elif page=='新興型樣挖掘':
+    st.subheader(f'{STOCKS[t]}｜{n} 特徵・{h} 日型樣')
+    k=st.columns(3); k[0].metric('型樣數',int(ca.Rules)); k[1].metric('測試覆蓋率',f'{ca.Coverage*100:.2f}%'); k[2].metric('平手／回退比例',f'{ca.FallbackTieRate*100:.2f}%')
+    p=a.csv(base+'patterns.csv'); sel=a.js(base+'selected_params.json'); st.write('驗證集選出的 CAEP 參數：',sel.get('CAEP',[])); st.caption('順序：最小支持度、最小成長率、最大型樣長度；以下是最終測試模型規則。')
+    if p is None or p.empty: st.warning('沒有符合門檻的型樣。模型回退至訓練資料多數類別，不能虛構解釋。')
+    else:
+        cl=st.radio('型樣目標類別',[1,0],format_func=direction,horizontal=True); p=p[p.Class==cl].sort_values('Weight',ascending=False)
+        top=p.head(15).copy(); top['目標支持度']=top.SupportTarget*100; top['另一類支持度']=top.SupportOther*100
+        if len(top): figure(px.bar(top,x=['目標支持度','另一類支持度'],y='Pattern',orientation='h',barmode='group',title='重要型樣的支持度 (%)'))
+        show_pct(p,['SupportTarget','SupportOther']); download_csv(p,'patterns.csv')
+    cuts=a.csv(base+'discretization.csv'); st.write('測試模型的離散化切點（bin0 低、bin1 中、bin2 高，依實際切點數而定）'); st.dataframe(cuts,hide_index=True,use_container_width=True)
+    st.latex(r'GR(P)=supp_C(P)/supp_{\bar C}(P)'); st.latex(r'w_C(P)=supp_C(P)\frac{GR(P)}{1+GR(P)}')
+    v=a.csv(base+'validation_caep.csv'); st.write('參數搜尋紀錄'); show_pct(v,['Accuracy','BalancedAccuracy','Coverage'])
+elif page=='CAEP 解釋器':
+    st.subheader('CAEP 分類依據｜歷史測試 vs 基準日預測')
+    mode=st.radio('解釋對象',['基準日預測','留出測試集個案'],horizontal=True)
+    if mode=='基準日預測':
+        f=subset(fc,t,h,n) if fc is not None else pd.DataFrame(); f=f[f.Model=='CAEP'] if not f.empty else f
+        if f.empty: no_detail()
+        else:
+            r=f.iloc[0]; st.write(f'基準日 {r.AsOf}：**{direction(r.Prediction)}**'); st.metric('上漲減非漲正規化分數',fmt(r.Score))
+            for col,title in [('TopUpPatterns','上漲命中型樣（最多三條）'),('TopNonUpPatterns','非漲命中型樣（最多三條）')]:
+                st.write(title); val=r.get(col); st.write(val.replace(' | ','\n\n') if isinstance(val,str) and val else '無列出型樣')
+            st.caption('基準日預測使用全歷史重新訓練的模型，切點與留出測試模型可能不同。只提供儲存的前三條型樣；無法據此重建全部累積分數。')
+            st.dataframe(a.csv(base+'forecast_discretization.csv'),hide_index=True,use_container_width=True)
+    else:
+        d=a.csv(base+'predictions.csv')
+        if d is None: no_detail()
+        else:
+            dt=st.selectbox('特徵日期（收盤後）',d.FeatureDate.tolist()); r=d[d.FeatureDate==dt].iloc[0]
+            k=st.columns(3); k[0].metric('模型預測',direction(r.CAEP)); k[1].metric('實際結果',direction(r[f'Up{h}'])); k[2].metric('分數差',fmt(r.CAEP_score))
+            st.write(f'目標日期：{r[f"Date{h}"]}'); figure(px.bar(x=['非漲','上漲'],y=[r.ScoreNonUp,r.ScoreUp],labels={'x':'類別','y':'正規化分數'}))
+            st.write(f'命中數：上漲 {int(r.HitsUp)} 條、非漲 {int(r.HitsNonUp)} 條。');
+            if bool(r.FallbackTie): st.warning('此筆回退至多數類別（沒有有效分數差或平手）。')
+            for col,title in [('TopUpPatterns','上漲主要型樣'),('TopNonUpPatterns','非漲主要型樣')]:
+                st.write(title); val=r.get(col); st.write(val.replace(' | ','\n\n') if isinstance(val,str) and val else '無列出型樣')
+            st.caption('括號內為個別型樣權重；正規化類別分數不是機率。')
+    st.latex(r'S_C(x)=\sum_{P\subseteq x}w_C(P),\quad S_C^*(x)=S_C(x)/Base_C')
+    st.caption('本版為限制型樣長度 1–3 的 CAEP 實作；類別基準分數由訓練資料計算。')
+elif page=='模型效能比較':
+    st.subheader('留出測試集模型比較')
+    scope=st.radio('比較範圍',['選定股票','三股平均'],horizontal=True); metric=st.selectbox('評估指標',['Accuracy','BalancedAccuracy','MacroF1','ROC_AUC'],index=1,format_func=lambda v:NAMES[v]); d=(cls[(cls.Ticker==t)&(cls.Horizon==h)] if scope=='選定股票' else avg[avg.Horizon==h]).copy(); d['百分比']=d[metric]*100; d['特徵']=d.Features.astype(str); d['模型']=d.Model.map(LABEL); fig=px.bar(d,x='模型',y='百分比',color='特徵',barmode='group');
+    if metric in ['BalancedAccuracy','ROC_AUC']: fig.add_hline(y=50,line_dash='dash')
+    figure(fig); show_pct(d.drop(columns=['百分比','特徵','模型'])); download_csv(d.drop(columns=['百分比','特徵','模型']),'model_metrics.csv')
+    st.subheader('混淆矩陣（選定股票與特徵）'); m=st.selectbox('模型',MODELS,format_func=lambda v:LABEL[v]); r=cc[cc.Model==m].iloc[0]; z=[[int(r.TN),int(r.FP)],[int(r.FN),int(r.TP)]]; fig=px.imshow(z,text_auto=True,x=['非漲','上漲'],y=['非漲','上漲'],labels={'x':'預測','y':'實際','color':'筆數'},color_continuous_scale='Blues'); figure(fig)
+    st.latex(r'Balanced\ Accuracy=\frac12(\frac{TP}{TP+FN}+\frac{TN}{TN+FP})'); st.caption('非漲包括平盤。不要將 50% 當作所有 Accuracy 指標的基準。')
+    cv=a.csv(f'{t}/legacy_development_cv.csv'); st.subheader('四折時間序列驗證（獨立於留出測試）')
+    if cv is not None: show_pct(cv[cv.Horizon==h]);
+else:
+    st.subheader('研究方法、公式與術語')
+    st.markdown('**資料流程：** OHLCV → 清理 → 特徵工程 → 時間切分 → 參數驗證 → 最終測試。離散化只用訓練資料建立切點；五日標籤不得跨越切分邊界。')
+    st.latex(r'r_{t,h}=C_{t+h}/C_t-1,\quad y_{t,h}=\mathbf{1}[r_{t,h}>0]')
+    for name,formula in [('Accuracy',r'(TP+TN)/(TP+TN+FP+FN)'),('Balanced Accuracy',r'(TP/(TP+FN)+TN/(TN+FP))/2'),('Precision',r'TP/(TP+FP)'),('Recall',r'TP/(TP+FN)'),('Specificity',r'TN/(TN+FP)'),('F1',r'2PR/(P+R)'),('Macro F1',r'(F1_0+F1_1)/2'),('MAE',r'\sum|y_i-\hat y_i|/n'),('MSE',r'\sum(y_i-\hat y_i)^2/n'),('RMSE',r'\sqrt{MSE}'),('R²',r'1-\sum(y_i-\hat y_i)^2/\sum(y_i-\bar y)^2'),('Support',r'count_C(P)/|D_C|'),('Growth Rate',r'supp_C(P)/supp_{\bar C}(P)'),('CAEP weight',r'supp_C(P)\cdot GR/(1+GR)')]:
+        st.write(name); st.latex(formula)
+    st.write('ROC-AUC：以模型分數衡量正負類別的排序區分能力。Pattern Coverage：至少命中一條規則的樣本比例。')
+    with st.expander('19 項特徵公式（C 收盤、V 成交量、I 大盤收盤）'):
+        for name,(desc,f) in FEATURES.items(): st.write(f'{name}｜{desc}'); st.latex(f)
+    st.markdown('**研究限制：** 未還原價格受公司行動影響；測試排名不代表未來最佳模型；CAEP 的零型樣或平手回退屬有效結果；未做顯著性檢定與交易成本回測。')
+    st.write('參考：Dong et al. (1999), CAEP: Classification by Aggregating Emerging Patterns；scikit-learn、XGBoost、yfinance 官方文件。')
+st.divider(); st.caption('V7.4.1｜固定 Colab 實驗快照；僅供課程研究，不提供即時交易建議。')

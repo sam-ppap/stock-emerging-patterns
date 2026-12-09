@@ -24,19 +24,35 @@ F14=F8+['Return3','Return10','Volatility5','Volatility20','MA20Slope5','RSIChang
 F19=F14+['TWII_Return1','TWII_Return5','TWII_MA20_Diff','TWII_Volatility10','RelativeReturn1']
 SETS={8:F8,14:F14,19:F19}
 HORIZONS=(1,5)
-AUTO_ADJUST=True
+AUTO_ADJUST=False
+DATA_ZIP=None
+CLASSIFIERS=('RF','XGBoost','LogisticRegression','HistGradientBoosting')
+MODELS=('Majority','Persistence',*CLASSIFIERS,'CAEP')
+F9=['Close','MA5','MA20',*F8[:6]]
 RF_GRID=[dict(max_depth=d,min_samples_leaf=m) for d,m in [(4,15),(6,10),(None,10)]]
-XGB_GRID=[dict(max_depth=d,learning_rate=lr,n_estimators=n) for d,lr,n in [(2,.05,150),(3,.05,200),(4,.03,200)]]
+XGB_GRID=[dict(max_depth=3,learning_rate=.03,n_estimators=250,min_child_weight=5,subsample=.8,colsample_bytree=.8,reg_lambda=5),dict(max_depth=2,learning_rate=.05,n_estimators=150),dict(max_depth=4,learning_rate=.03,n_estimators=200)]
 
 # %% 2. 資料與特徵
 def download(ticker):
+    if DATA_ZIP is not None:
+        import zipfile
+        with zipfile.ZipFile(DATA_ZIP) as z:
+            meta=json.loads(z.read('metadata.json'))
+            if meta.get('auto_adjust') != AUTO_ADJUST: raise ValueError('CSV adjustment setting mismatch')
+            filename='TWII.csv' if ticker=='^TWII' else ticker+'.csv'
+            raw=pd.read_csv(z.open(filename),parse_dates=['Date']).set_index('Date').sort_index()
+        last=raw['Close'].last_valid_index()
+        if last is None: raise ValueError(f'{ticker}: no valid Close')
+        return raw.loc[:last]
     import yfinance as yf
     raw = yf.download(ticker, start=START, end=END, auto_adjust=AUTO_ADJUST, progress=False, threads=False)
     if isinstance(raw.columns, pd.MultiIndex):
         raw.columns = raw.columns.get_level_values(0)
     if raw.empty:
         raise RuntimeError(f'{ticker}: Yahoo Finance 無資料，請檢查網路或稍後重試。')
-    return raw
+    last=raw['Close'].last_valid_index()
+    if last is None: raise ValueError(f'{ticker}: no valid Close')
+    return raw.loc[:last]
 
 def prepare(raw, market):
     d = raw[['Open','High','Low','Close','Volume']].copy().sort_index()
@@ -46,12 +62,12 @@ def prepare(raw, market):
     d.loc[~valid,:] = np.nan
     c = d.Close
     ma5, ma20 = c.rolling(5).mean(), c.rolling(20).mean()
+    d['MA5'],d['MA20']=ma5,ma20
     delta = c.diff()
     # RSI 採 14 日簡單平均（非 Wilder 平滑）。
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
-    d['RSI14'] = 100 - 100/(1 + gain/loss)
-    d.loc[(gain==0)&(loss==0),'RSI14'] = 50
+    d['RSI14'] = 100 - 100/(1 + gain/(loss+1e-10))
     d['Return1'] = c.pct_change(1,fill_method=None)
     d['Return5'] = c.pct_change(5,fill_method=None)
     d['VolumeRatio'] = d.Volume/d.Volume.rolling(5).mean()
@@ -170,11 +186,20 @@ def demo_data(seed=42):
     return pd.DataFrame(dict(Open=o,High=np.maximum(o,c)*1.01,Low=np.minimum(o,c)*.99,Close=c,Volume=r.integers(1000,5000,n)),index=pd.bdate_range('2020-01-01',periods=n))
 
 def classifier(name,params):
-    if name=='RF': return RandomForestClassifier(n_estimators=200,random_state=SEED,n_jobs=2,**params)
+    if name=='RF': return RandomForestClassifier(n_estimators=300,random_state=SEED,n_jobs=1,**params)
+    if name=='V1_RF': return RandomForestClassifier(n_estimators=300,max_depth=8,min_samples_leaf=5,random_state=SEED,n_jobs=1)
+    if name=='LogisticRegression':
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+        from sklearn.linear_model import LogisticRegression
+        return make_pipeline(StandardScaler(),LogisticRegression(max_iter=1000,random_state=SEED,**params))
+    if name=='HistGradientBoosting':
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        return HistGradientBoostingClassifier(max_iter=150,learning_rate=.04,max_leaf_nodes=7,min_samples_leaf=20,l2_regularization=2.,early_stopping=False,random_state=SEED,**params)
     from xgboost import XGBClassifier
-    return XGBClassifier(objective='binary:logistic',eval_metric='logloss',tree_method='hist',random_state=SEED,n_jobs=2,**params)
+    return XGBClassifier(objective='binary:logistic',eval_metric='logloss',tree_method='hist',random_state=SEED,n_jobs=1,**params)
 
-def regressor(): return RandomForestRegressor(n_estimators=300,max_depth=6,min_samples_leaf=10,random_state=SEED,n_jobs=2)
+def regressor(): return RandomForestRegressor(n_estimators=300,max_depth=6,min_samples_leaf=10,random_state=SEED,n_jobs=1)
 
 def plot_class(rows,out,title):
     fig,ax=plt.subplots(figsize=(9,4)); rows.set_index('Model')[['Accuracy','BalancedAccuracy','MacroF1']].plot.bar(ax=ax,rot=12); ax.set_ylim(0,1); ax.axhline(.5,color='gray',ls='--'); ax.set_title(title); fig.tight_layout(); fig.savefig(out/'model_comparison.png',dpi=150); plt.close(fig)
@@ -192,7 +217,7 @@ def classification(ticker,d,tr,va,fit,te,features,h,out,fast=False):
     grid=CAEP_GRID if not fast else [(.05,1.5,k) for k in (1,2,3)]
     tune=Miner(X(tr),y(tr)).tune(X(va),y(va),grid); tune.to_csv(out/'validation_caep.csv',index=False)
     best=tune.iloc[0]; selected={'CAEP':(float(best.Support),float(best.Growth),int(best.MaxLength))}; tree_rows=[]
-    for name,pg in [('RF',RF_GRID),('XGBoost',XGB_GRID)]:
+    for name,pg in [('RF',RF_GRID),('XGBoost',XGB_GRID),('LogisticRegression',[{}]),('HistGradientBoosting',[{}])]:
         scores=[]
         for i,params in enumerate(pg if not fast else pg[:1]):
             model=classifier(name,params).fit(X(tr),y(tr)); p=model.predict(X(va)); b=balanced_accuracy_score(y(va),p)
@@ -202,10 +227,11 @@ def classification(ticker,d,tr,va,fit,te,features,h,out,fast=False):
     miner=Miner(X(fit),y(fit)).select(*selected['CAEP']); det=miner.details(X(te)); rules=miner.rules()
     rules.to_csv(out/'patterns.csv',index=False); rules.groupby('Class').head(10).to_csv(out/'top_patterns.csv',index=False); miner.cuts_frame().to_csv(out/'discretization.csv',index=False)
     preds={'Majority':(np.full(len(te),miner.majority),np.full(len(te),float(miner.majority))), 'Persistence':((te[f'Return{h}']>0).astype(int),te[f'Return{h}']), 'CAEP':(det.Prediction,det.ScoreUp-det.ScoreNonUp)}
-    for name in ('RF','XGBoost'):
-        model=classifier(name,selected[name]).fit(X(fit),y(fit)); preds[name]=(model.predict(X(te)),model.predict_proba(X(te))[:,1]); pd.DataFrame(dict(Feature=features,Importance=model.feature_importances_)).sort_values('Importance',ascending=False).to_csv(out/f'{name}_importance.csv',index=False)
+    for name in CLASSIFIERS:
+        model=classifier(name,selected[name]).fit(X(fit),y(fit)); preds[name]=(model.predict(X(te)),model.predict_proba(X(te))[:,1])
+        if hasattr(model,'feature_importances_'): pd.DataFrame(dict(Feature=features,Importance=model.feature_importances_)).sort_values('Importance',ascending=False).to_csv(out/f'{name}_importance.csv',index=False)
     pred=te[['Close',f'Date{h}',f'Ret{h}',f'Up{h}']].copy(); pred.index.name='FeatureDate'; rows=[]
-    for name in ('Majority','Persistence','RF','XGBoost','CAEP'):
+    for name in MODELS:
         p,s=preds[name]; pred[name]=p; pred[name+'_score']=s
         rows.append(dict(Ticker=ticker,Features=n,Horizon=h,Model=name,**metrics(y(te),p,s),Coverage=float((det.HitsNonUp+det.HitsUp>0).mean()) if name=='CAEP' else np.nan,Rules=len(rules) if name=='CAEP' else np.nan,FallbackTieRate=float(det.FallbackTie.mean()) if name=='CAEP' else np.nan))
     pred.join(det.drop(columns='Prediction')).to_csv(out/'predictions.csv'); summary=pd.DataFrame(rows); summary.to_csv(out/'metrics.csv',index=False); plot_class(summary,out,f'{ticker} | {n} features | {h} day(s)')
@@ -216,7 +242,7 @@ def classification(ticker,d,tr,va,fit,te,features,h,out,fast=False):
         if y(known).nunique()==2:
             live=Miner(X(known),y(known)).select(*selected['CAEP']); dd=live.details(X(latest)).iloc[0]; live.cuts_frame().to_csv(out/'forecast_discretization.csv',index=False)
             meta=dict(Ticker=ticker,Features=n,Horizon=h,AsOf=str(latest.index[0].date()),Close=float(latest.Close.iloc[0])); future.append(dict(**meta,Model='CAEP',Prediction=int(dd.Prediction),Score=float(dd.ScoreUp-dd.ScoreNonUp),TopUpPatterns=dd.TopUpPatterns,TopNonUpPatterns=dd.TopNonUpPatterns))
-            for name in ('RF','XGBoost'):
+            for name in CLASSIFIERS:
                 model=classifier(name,selected[name]).fit(X(known),y(known)); future.append(dict(**meta,Model=name,Prediction=int(model.predict(X(latest))[0]),Score=float(model.predict_proba(X(latest))[0,1])))
     pd.DataFrame(future).to_csv(out/'future_classification.csv',index=False)
     (out/'caep_metadata.json').write_text(json.dumps(dict(base_nonup=float(miner.baseline[0]),base_up=float(miner.baseline[1]),majority=miner.majority,params=miner.params),indent=2))
@@ -226,11 +252,11 @@ def classification(ticker,d,tr,va,fit,te,features,h,out,fast=False):
 
 def regression(ticker,d,fit,te,h,out):
     out.mkdir(parents=True,exist_ok=True); c=te.Close.to_numpy(); actual=te[f'Close{h}'].to_numpy(); y=te[f'Up{h}'].astype(int)
-    m1=regressor().fit(fit[F8],fit[f'Close{h}']); m2=regressor().fit(fit[F8],fit[f'Ret{h}'])
-    preds={'PricePersistence':c,'V1_DirectPrice_RF':m1.predict(te[F8]),'V2_Return_RF':c*(1+m2.predict(te[F8]))}
+    m1=RandomForestRegressor(n_estimators=300,max_depth=8,min_samples_leaf=5,random_state=SEED,n_jobs=1).fit(fit[F9],fit[f'Close{h}']); m2=regressor().fit(fit[F8],fit[f'Ret{h}'])
+    preds={'PricePersistence':c,'V1_DirectPrice_RF':m1.predict(te[F9]),'V2_Return_RF':c*(1+m2.predict(te[F8]))}
     rows=[]; dirs=[]; pred=te[['Close',f'Date{h}',f'Close{h}',f'Ret{h}',f'Up{h}']].copy(); pred.index.name='FeatureDate'
     for name,p in preds.items():
-        pred[name]=p; s=p/c-1; mse=mean_squared_error(actual,p); meta=dict(Ticker=ticker,Horizon=h,Features=8,Model=name)
+        pred[name]=p; s=p/c-1; mse=mean_squared_error(actual,p); meta=dict(Ticker=ticker,Horizon=h,Features=9 if name=='V1_DirectPrice_RF' else (0 if name=='PricePersistence' else 8),Model=name)
         rows.append(dict(**meta,MAE=mean_absolute_error(actual,p),MSE=mse,RMSE=np.sqrt(mse),R2=r2_score(actual,p),ReturnMAE=mean_absolute_error(actual/c-1,s),N=len(actual)))
         dirs.append(dict(**meta,**metrics(y,(s>0).astype(int),s)))
     pred.to_csv(out/'price_predictions.csv'); summary=pd.DataFrame(rows); summary.to_csv(out/'regression_metrics.csv',index=False); directions=pd.DataFrame(dirs); directions.to_csv(out/'regression_direction_metrics.csv',index=False)
@@ -240,12 +266,32 @@ def regression(ticker,d,fit,te,h,out):
     latest=d.iloc[[-1]]; future=[]
     if latest[F8].notna().to_numpy().all():
         known=d.dropna(subset=F8+[f'Ret{h}',f'Date{h}']); known=known[known[f'Date{h}']<=latest.index[0]]; price=float(latest.Close.iloc[0]); xx=latest[F8]
-        for name,p in [('PricePersistence',price),('V1_DirectPrice_RF',float(regressor().fit(known[F8],known[f'Close{h}']).predict(xx)[0])),('V2_Return_RF',price*(1+float(regressor().fit(known[F8],known[f'Ret{h}']).predict(xx)[0])))]:
+        for name,p in [('PricePersistence',price),('V1_DirectPrice_RF',float(RandomForestRegressor(n_estimators=300,max_depth=8,min_samples_leaf=5,random_state=SEED,n_jobs=1).fit(known[F9],known[f'Close{h}']).predict(latest[F9])[0])),('V2_Return_RF',price*(1+float(regressor().fit(known[F8],known[f'Ret{h}']).predict(xx)[0])))]:
             future.append(dict(Ticker=ticker,Horizon=h,AsOf=str(latest.index[0].date()),Close=price,Model=name,PredictedPrice=p,PredictedReturn=p/price-1,Prediction=int(p>price)))
     pd.DataFrame(future).to_csv(out/'future_regression.csv',index=False)
     return summary,directions,future
 
-# %% 7. 完整執行與總表
+# %% 7. 期中模型補充實驗（同一切分；CV 僅開發資料）
+def legacy_comparison(ticker,fit,te,out):
+    from sklearn.model_selection import TimeSeriesSplit
+    rows=[]; cv=[]
+    for h in HORIZONS:
+        y=lambda a:a[f'Up{h}'].astype(int)
+        m=classifier('V1_RF',{}).fit(fit[F9],y(fit)); p=m.predict(te[F9]); score=m.predict_proba(te[F9])[:,1]
+        rows.append(dict(Ticker=ticker,Horizon=h,Features=9,Model='V1_RF',**metrics(y(te),p,score)))
+        for n in (14,19):
+            features=SETS[n]
+            for fold,(ti,vi) in enumerate(TimeSeriesSplit(n_splits=4,gap=5).split(fit),1):
+                a,b=fit.iloc[ti],fit.iloc[vi]; a=a[a.Date5<b.index[0]]
+                for name,params in [('Majority',{}),('RF',dict(max_depth=6,min_samples_leaf=10)),('XGBoost',XGB_GRID[0]),('LogisticRegression',{}),('HistGradientBoosting',{})]:
+                    if name=='Majority': p=np.full(len(b),int(y(a).mean()>.5)); score=p
+                    else:
+                        m=classifier(name,params).fit(a[features],y(a)); p=m.predict(b[features]); score=m.predict_proba(b[features])[:,1]
+                    cv.append(dict(Ticker=ticker,Horizon=h,Features=n,Fold=fold,Model=name,**metrics(y(b),p,score)))
+    pd.DataFrame(rows).to_csv(out/'v1_classification_metrics.csv',index=False)
+    pd.DataFrame(cv).to_csv(out/'legacy_development_cv.csv',index=False)
+
+# %% 8. 完整執行與總表
 
 def run_all(output=None,demo=False,fast=False,tickers=None):
     import platform,sklearn,xgboost
@@ -253,9 +299,13 @@ def run_all(output=None,demo=False,fast=False,tickers=None):
     if out.exists() and any(out.iterdir()): raise FileExistsError(f'{out} 已有結果，請改用新資料夾，避免混用')
     out.mkdir(parents=True,exist_ok=True); tickers=['DEMO'] if demo else list(tickers or TICKERS)
     env=dict(demo=demo,fast=fast,python=platform.python_version(),pandas=pd.__version__,numpy=np.__version__,sklearn=sklearn.__version__,xgboost=xgboost.__version__,start=START,end_exclusive=END,auto_adjust=AUTO_ADJUST,seed=SEED,tickers=tickers,features=SETS,horizons=HORIZONS)
-    if not demo:
+    if not demo and DATA_ZIP is None:
         import yfinance as yf
         env['yfinance']=yf.__version__
+    if DATA_ZIP is not None:
+        import zipfile,hashlib
+        with zipfile.ZipFile(DATA_ZIP) as z: env['source_metadata']=json.loads(z.read('metadata.json'))
+        env['source_sha256']=hashlib.sha256(Path(DATA_ZIP).read_bytes()).hexdigest()
     (out/'environment.json').write_text(json.dumps(env,indent=2),encoding='utf-8')
     market=demo_data(99) if demo else download('^TWII'); market.to_csv(out/'market_raw.csv')
     cls=[]; regs=[]; dirs=[]; fc=[]; fr=[]; errors={}
@@ -268,21 +318,22 @@ def run_all(output=None,demo=False,fast=False,tickers=None):
                 print(f'{t} | {h}d | regression',flush=True); r,di,f=regression(t,d,fit,te,h,dest/f'H{h}_regression'); regs.append(r); dirs.append(di); fr.extend(f)
                 for n,features in SETS.items():
                     print(f'{t} | {h}d | {n} features',flush=True); r,f=classification(t,d,tr,va,fit,te,features,h,dest/f'H{h}_F{n}',fast); cls.append(r); fc.extend(f)
+            print(f'{t} | supplementary V1 + 4-fold CV',flush=True); legacy_comparison(t,fit,te,dest)
         except Exception as e:
             errors[t]=repr(e); print(f'ERROR {t}: {e}',flush=True)
     (out/'errors.json').write_text(json.dumps(errors,ensure_ascii=False,indent=2),encoding='utf-8')
     for frames,name in [(cls,'all_classification_metrics.csv'),(regs,'all_regression_metrics.csv'),(dirs,'all_regression_direction_metrics.csv')]:
         if frames: pd.concat(frames,ignore_index=True).to_csv(out/name,index=False,encoding='utf-8-sig')
     pd.DataFrame(fc).to_csv(out/'all_future_classification.csv',index=False); pd.DataFrame(fr).to_csv(out/'all_future_regression.csv',index=False)
-    expected=len(tickers)*len(HORIZONS)*len(SETS)*5; count=sum(len(x) for x in cls); complete=not errors and count==expected and sum(len(x) for x in regs)==len(tickers)*len(HORIZONS)*3
-    (out/'status.json').write_text(json.dumps(dict(complete=complete,expected_classification_rows=expected,actual_classification_rows=count,demo=demo,fast=fast,expected_future_classification_rows=len(tickers)*len(HORIZONS)*len(SETS)*3,actual_future_classification_rows=len(fc),expected_future_regression_rows=len(tickers)*len(HORIZONS)*3,actual_future_regression_rows=len(fr)),indent=2),encoding='utf-8')
+    expected=len(tickers)*len(HORIZONS)*len(SETS)*len(MODELS); count=sum(len(x) for x in cls); complete=not errors and count==expected and sum(len(x) for x in regs)==len(tickers)*len(HORIZONS)*3
+    (out/'status.json').write_text(json.dumps(dict(complete=complete,expected_classification_rows=expected,actual_classification_rows=count,demo=demo,fast=fast,expected_future_classification_rows=len(tickers)*len(HORIZONS)*len(SETS)*(len(CLASSIFIERS)+1),actual_future_classification_rows=len(fc),expected_future_regression_rows=len(tickers)*len(HORIZONS)*3,actual_future_regression_rows=len(fr)),indent=2),encoding='utf-8')
     if not cls: raise RuntimeError(f'無成功分類實驗：{errors}')
     scores=pd.concat(cls,ignore_index=True); prices=pd.concat(regs,ignore_index=True)
     agg=scores.groupby(['Horizon','Features','Model'],as_index=False).agg(Stocks=('Ticker','nunique'),Accuracy=('Accuracy','mean'),BalancedAccuracy=('BalancedAccuracy','mean'),MacroF1=('MacroF1','mean'),ROC_AUC=('ROC_AUC','mean')); agg.to_csv(out/'classification_mean_by_stock.csv',index=False)
     for h in HORIZONS:
         fig,axes=plt.subplots(1,3,figsize=(13,4),sharey=True)
         for ax,n in zip(axes,SETS):
-            p=agg[(agg.Horizon==h)&(agg.Features==n)].set_index('Model').BalancedAccuracy.reindex(['Majority','Persistence','RF','XGBoost','CAEP']); p.plot.bar(ax=ax,rot=25); ax.set_ylim(0,1); ax.axhline(.5,color='gray',ls='--'); ax.set_title(f'{n} features'); ax.set_ylabel('Mean Balanced Accuracy')
+            p=agg[(agg.Horizon==h)&(agg.Features==n)].set_index('Model').BalancedAccuracy.reindex(MODELS); p.plot.bar(ax=ax,rot=25); ax.set_ylim(0,1); ax.axhline(.5,color='gray',ls='--'); ax.set_title(f'{n} features'); ax.set_ylabel('Mean Balanced Accuracy')
         fig.suptitle(f'{h} day(s) | equal-weight mean across available stocks'); fig.tight_layout(); fig.savefig(out/f'comparison_H{h}.png',dpi=160); plt.close(fig)
     if not complete: warnings.warn('實驗不完整；檢查 errors.json 與 status.json，不可視為三股完整比較')
     print(scores[['Ticker','Horizon','Features','Model','Accuracy','BalancedAccuracy','MacroF1']].round(4).to_string(index=False)); print(prices.round(5).to_string(index=False)); print(f'Complete={complete}, demo={demo}, fast={fast}')
@@ -290,4 +341,4 @@ def run_all(output=None,demo=False,fast=False,tickers=None):
 
 if __name__=='__main__':
     import argparse
-    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--demo',action='store_true'); p.add_argument('--fast',action='store_true'); p.add_argument('--output'); a=p.parse_args(); run_all(a.output,a.demo,a.fast)
+    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--demo',action='store_true'); p.add_argument('--fast',action='store_true'); p.add_argument('--output'); p.add_argument('--data-zip'); p.add_argument('--ticker',choices=TICKERS); a=p.parse_args(); DATA_ZIP=a.data_zip; run_all(a.output,a.demo,a.fast,[a.ticker] if a.ticker else None)
