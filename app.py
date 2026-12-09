@@ -60,8 +60,9 @@ def no_detail(): st.info('請在左側上傳你的完整 Colab 結果 ZIP，以�
 
 st.set_page_config(page_title='台股預測與型樣挖掘',page_icon='📊',layout='wide')
 st.title('台股趨勢預測與新興型樣挖掘')
-st.caption('大數據分析期末專題 · V7.4.1｜研究展示版 · Yahoo Finance / CAEP / Machine Learning')
+st.caption('大數據分析期末專題 · V7.5｜研究展示版（保留 V7.4.1） · Yahoo Finance / CAEP / Machine Learning')
 st.sidebar.header('研究控制台')
+st.sidebar.caption('V7.5 新功能可直接查看，不需上傳 ZIP。')
 upload = st.sidebar.file_uploader('完整 Colab 實驗結果 ZIP（選填）', type=['zip'], help='只在目前工作階段讀取，不寫入 GitHub。請勿上傳敏感資料。')
 try:
     a=Archive(BytesIO(upload.getvalue()) if upload else ROOT/'research_summary.zip')
@@ -75,7 +76,7 @@ full=bool(upload)
 fc=a.csv('all_future_classification.csv'); fr=a.csv('all_future_regression.csv')
 asof=str(fc.AsOf.max()) if fc is not None else '2026-12-07'
 st.info(f'資料模式：{"上傳完整實驗" if full else "內建研究統計"}｜預測基準日 {asof}｜歷史研究快照，非即時行情或投資建議。')
-page=st.sidebar.radio('功能頁面',['研究總覽','股票技術分析','股價迴歸預測','漲跌分類預測','新興型樣挖掘','CAEP 解釋器','模型效能比較','研究原理與公式'])
+page=st.sidebar.radio('功能頁面',['研究總覽','股票技術分析','股價迴歸預測','漲跌分類預測','新興型樣挖掘','CAEP 解釋器','模型效能比較','V7.5 穩定型樣與混合模型','研究原理與公式'])
 t=st.sidebar.selectbox('股票',list(STOCKS),format_func=lambda v:f'{STOCKS[v]} ({v})')
 h=st.sidebar.radio('預測天數',[1,5],format_func=lambda x:f'{x} 個交易日後',horizontal=True)
 n=st.sidebar.radio('特徵數量',[8,14,19],horizontal=True)
@@ -87,6 +88,7 @@ if page=='研究總覽':
     k=st.columns(4)
     for c,l,v in zip(k,['研究股票','分類評估','迴歸評估','預測期間'],[len(STOCKS),len(cls),len(reg),'1 / 5 日']): c.metric(l,v)
     st.subheader('研究歷程與核心問題')
+    st.info('初次使用：選擇左側股票、預測天數與特徵數。若要查看 V7.5 新模型，請直接選「V7.5 穩定型樣與混合模型」，不用上傳 ZIP。原 V7.4.1 詳細行情仍需要完整 Colab ZIP。')
     st.markdown('V1 直接股價 → V2 報酬率迴歸 → V3 14 特徵 → V4 19 特徵 → V5 預測時間 → V6 模型比較 → V7 CAEP 新興型樣挖掘。')
     st.write('研究目標：檢驗歷史行情是否存在可解釋、具有辨識力的型樣，而非宣稱 AI 一定能預測市場。')
     g=avg[avg.Horizon==h].copy(); g['BA (%)']=g.BalancedAccuracy*100; g['特徵']=g.Features.astype(str); g['模型']=g.Model.map(LABEL)
@@ -139,6 +141,7 @@ elif page=='漲跌分類預測':
 elif page=='新興型樣挖掘':
     st.subheader(f'{STOCKS[t]}｜{n} 特徵・{h} 日型樣')
     k=st.columns(3); k[0].metric('型樣數',int(ca.Rules)); k[1].metric('測試覆蓋率',f'{ca.Coverage*100:.2f}%'); k[2].metric('平手／回退比例',f'{ca.FallbackTieRate*100:.2f}%')
+    k=st.columns(2); k[0].metric('最終測試 Accuracy',f'{ca.Accuracy*100:.2f}%'); k[1].metric('最終測試 Balanced Accuracy',f'{ca.BalancedAccuracy*100:.2f}%')
     p=a.csv(base+'patterns.csv'); sel=a.js(base+'selected_params.json'); st.write('驗證集選出的 CAEP 參數：',sel.get('CAEP',[])); st.caption('順序：最小支持度、最小成長率、最大型樣長度；以下是最終測試模型規則。')
     if p is None or p.empty: st.warning('沒有符合門檻的型樣。模型回退至訓練資料多數類別，不能虛構解釋。')
     else:
@@ -148,7 +151,7 @@ elif page=='新興型樣挖掘':
         show_pct(p,['SupportTarget','SupportOther']); download_csv(p,'patterns.csv')
     cuts=a.csv(base+'discretization.csv'); st.write('測試模型的離散化切點（bin0 低、bin1 中、bin2 高，依實際切點數而定）'); st.dataframe(cuts,hide_index=True,use_container_width=True)
     st.latex(r'GR(P)=supp_C(P)/supp_{\bar C}(P)'); st.latex(r'w_C(P)=supp_C(P)\frac{GR(P)}{1+GR(P)}')
-    v=a.csv(base+'validation_caep.csv'); st.write('參數搜尋紀錄'); show_pct(v,['Accuracy','BalancedAccuracy','Coverage'])
+    v=a.csv(base+'validation_caep.csv'); st.write('參數搜尋紀錄（驗證集，非最終測試集）'); show_pct(v,['Accuracy','BalancedAccuracy','Coverage'])
 elif page=='CAEP 解釋器':
     st.subheader('CAEP 分類依據｜歷史測試 vs 基準日預測')
     mode=st.radio('解釋對象',['基準日預測','留出測試集個案'],horizontal=True)
@@ -184,6 +187,35 @@ elif page=='模型效能比較':
     st.latex(r'Balanced\ Accuracy=\frac12(\frac{TP}{TP+FN}+\frac{TN}{TN+FP})'); st.caption('非漲包括平盤。不要將 50% 當作所有 Accuracy 指標的基準。')
     cv=a.csv(f'{t}/legacy_development_cv.csv'); st.subheader('四折時間序列驗證（獨立於留出測試）')
     if cv is not None: show_pct(cv[cv.Horizon==h]);
+elif page=='V7.5 穩定型樣與混合模型':
+    st.subheader('V7.5｜新興型樣穩定性與混合式分類')
+    st.caption('固定歷史資料的探索性滾動驗證：與 V7.4.1 的留出測試結果分開，不是即時預測。')
+    st.info('這一頁不需要上傳 ZIP。選左側股票、預測天數、特徵數，就能查看四輪滾動驗證結果。')
+    try:
+        v=Archive(ROOT/'v75_summary.zip'); vs=v.csv('v75_summary.csv'); vf=v.csv('v75_fold_metrics.csv'); vr=v.csv('v75_stable_rules.csv'); vg=v.csv('v75_validation_grid.csv')
+        if not v.js('v75_status.json').get('complete') or len(vs)!=108 or len(vf)!=432: raise ValueError('V7.5 結果不完整')
+    except Exception as e:
+        st.error(f'無法開啟 V7.5 摘要：{e}'); st.stop()
+    st.markdown('**原始 CAEP**：所有符合門檻的型樣。 **Stable CAEP**：保留跨期間方向穩定的型樣。 **Hybrid**：有充分穩定型樣才用 CAEP，否則用 RF。 **Selective CAEP**：證據不足時不預測。')
+    d=subset(vs,t,h,n); hybrid=d[d.Model=='Hybrid'].iloc[0]; rfrow=d[d.Model=='RF'].iloc[0]; stable=d[d.Model=='StableCAEP'].iloc[0]; raw=d[d.Model=='CAEP'].iloc[0]; sel=d[d.Model=='SelectiveCAEP'].iloc[0]
+    k=st.columns(4); k[0].metric('Hybrid 平衡準確率',f'{hybrid.BalancedAccuracy*100:.2f}%',f'{(hybrid.BalancedAccuracy-rfrow.BalancedAccuracy)*100:+.2f} pp vs RF'); k[1].metric('CAEP 實際使用率',f'{hybrid.CAEPUsage*100:.2f}%'); k[2].metric('RF 備援率',f'{hybrid.FallbackRate*100:.2f}%'); k[3].metric('穩定型樣覆蓋率',f'{stable.PatternCoverage*100:.2f}%')
+    if hybrid.CAEPUsage==0: st.warning('本組混合模型沒有採用 CAEP，結果完全依賴 RF。')
+    st.write('四輪合併評估（各日期只評估一次）')
+    chart=d[d.Model!='SelectiveCAEP'].copy(); chart['BA (%)']=chart.BalancedAccuracy*100
+    fig=px.bar(chart,x='Model',y='BA (%)',text_auto='.2f'); fig.add_hline(y=50,line_dash='dash'); figure(fig)
+    show_pct(d[['Model','N','Predicted','Accuracy','BalancedAccuracy','MacroF1','PatternCoverage','PredictionCoverage','CAEPUsage','FallbackRate']],['Accuracy','BalancedAccuracy','MacroF1','PatternCoverage','PredictionCoverage','CAEPUsage','FallbackRate'])
+    st.caption('Selective CAEP 的 Accuracy 與 BA 僅針對有預測的樣本；未預測或只涵蓋單一類別時，BA 顯示空值。不可直接拿選擇性準確率與全樣本準確率排名。')
+    st.subheader('四輪時間序列驗證')
+    f=subset(vf,t,h,n); fc=f[f.Model!='SelectiveCAEP'].copy(); fc['BA (%)']=fc.BalancedAccuracy*100; figure(px.line(fc,x='Fold',y='BA (%)',color='Model',markers=True))
+    fold=st.selectbox('查看第幾輪的穩定型樣',[1,2,3,4]); fr=f[(f.Fold==fold)&(f.Model=='Hybrid')].iloc[0]
+    st.write(f'訓練截止：{fr.TrainEnd}｜測試區間：{fr.TestStart} ~ {fr.TestEnd}｜穩定性門檻 {fr.StabilityThreshold:.0%}｜分數差門檻 {fr.MarginThreshold:g}')
+    r=subset(vr,t,h,n); r=r[r.Fold==fold].sort_values('Weight',ascending=False)
+    if r.empty: st.warning('此輪沒有通過門檻的穩定型樣。Hybrid 使用 RF 作備援，Selective 不做預測。')
+    else: show_pct(r,['Support','Stability'])
+    st.write('內部驗證參數選擇（不使用該輪外部測試）'); g=subset(vg,t,h,n); show_pct(g[g.Fold==fold],['ValidationBA','ValidationUsage','StabilityThreshold'])
+    st.latex(r'Stability_C(P)=K_{valid}/4'); st.latex(r'w_{stable}=supp_C(P)\frac{GR(P)}{1+GR(P)}\cdot Stability_C(P)')
+    st.caption('固定 Support=5%、Growth=1.5、最長 2 條件；比較 50%、75%、100% 穩定性與 0.25、0.5、1.0 分數差門檻。原始 CAEP 對照使用同切點同門檻，但不乘穩定性。這是探索性實驗，不是全新獨立測試。')
+    download_csv(d,'v75_summary.csv')
 else:
     st.subheader('研究方法、公式與術語')
     st.markdown('**資料流程：** OHLCV → 清理 → 特徵工程 → 時間切分 → 參數驗證 → 最終測試。離散化只用訓練資料建立切點；五日標籤不得跨越切分邊界。')
@@ -195,4 +227,4 @@ else:
         for name,(desc,f) in FEATURES.items(): st.write(f'{name}｜{desc}'); st.latex(f)
     st.markdown('**研究限制：** 未還原價格受公司行動影響；測試排名不代表未來最佳模型；CAEP 的零型樣或平手回退屬有效結果；未做顯著性檢定與交易成本回測。')
     st.write('參考：Dong et al. (1999), CAEP: Classification by Aggregating Emerging Patterns；scikit-learn、XGBoost、yfinance 官方文件。')
-st.divider(); st.caption('V7.4.1｜固定 Colab 實驗快照；僅供課程研究，不提供即時交易建議。')
+st.divider(); st.caption('V7.5｜V7.4.1 固定 Colab 快照 + V7.5 探索性滾動驗證；僅供課程研究。')
