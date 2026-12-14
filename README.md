@@ -121,3 +121,25 @@ Emerging Patterns · CAEP · Random Forest · XGBoost · Logistic Regression · 
 ## Streamlit 研究展示網站
 
 入口 `app.py`，以 `requirements.txt` 安裝網站依賴，預設讀取 `research_summary.zip`（本次 Colab 正式實驗摘要），不重訓或下載最新行情。完整歷史行情與逐筆預測須在網站側邊欄上傳完整 Colab 結果 ZIP。詳細部署步驟見 [網站部署說明](網站部署說明.md)。網站尚待實際部署及驗收。正式報告統一以 2026-12-09 09:39 Colab 結果為準。
+
+
+## V8.2｜跨市場累積隔夜資訊與穩定型樣共識模型
+
+延續 V7.5 的新興型樣挖掘（Emerging Pattern Mining）與 Stable CAEP，V8.2 新增美股市場資訊、累積隔夜對數報酬率以及五票共識機制。研究標的為台積電、鴻海、聯發科；預測時間為下一交易日 08:45，目標為該日收盤是否高於前一交易日收盤（平盤歸為非上漲）。
+
+### 歷史實驗結果（第 2–4 折，五票共識）
+
+| 股票 | Accuracy | Balanced Accuracy | Coverage |
+|---|---:|---:|---:|
+| 台積電 | 74.48% | 74.48% | 70.19% |
+| 鴻海 | 69.69% | 69.03% | 46.99% |
+| 聯發科 | 69.29% | 69.43% | 54.04% |
+| 三股合併 | 71.53% | 71.53% | 57.07% |
+
+三股合併共 2,043 筆候選樣本，實際預測 1,166 筆，其中 834 筆正確；其餘 877 筆拒絕預測。原 V7.5 RF 基準為 Accuracy 51.09%、Balanced Accuracy 50.28%、Coverage 100%。新舊版本預測時間、樣本及覆蓋率不同，不能將 20.44 個百分點的帳面差異解讀為同條件下的模型改善。
+
+- [V8.2 研究說明](v82/V82_RESEARCH.md)
+- [V8.2 Colab Notebook](v82/V82_overnight_research_Colab.ipynb)
+- [V8.2 Python 主程式](v82/v82_research.py)
+
+以上為組員提供的歷史實驗紀錄，尚未以本次提供的檔案重新訓練；完整重現需另取得 `V81_input_snapshot.zip`。歷史回溯成績不代表即時預測或交易獲利。
