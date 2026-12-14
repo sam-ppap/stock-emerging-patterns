@@ -8,6 +8,7 @@ import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from v82_dashboard import render_v82
 
 ROOT = Path(__file__).resolve().parent
 STOCKS = {'2330.TW':'台積電','2317.TW':'鴻海','2454.TW':'聯發科'}
@@ -58,12 +59,23 @@ def fmt(v): return '—' if pd.isna(v) else f'{v:.4f}'
 
 def no_detail(): st.info('請在左側上傳你的完整 Colab 結果 ZIP，以開啟歷史行情、逐日預測與詳細解釋。公開版不內含原始日線。')
 
-st.set_page_config(page_title='台股預測與型樣挖掘',page_icon='📊',layout='wide')
+st.set_page_config(page_title='台股預測與型樣挖掘｜V8.2',page_icon='📊',layout='wide')
+st.sidebar.header('V8.2 研究控制台')
+st.sidebar.caption('期末完整整合版｜保留 V7.4.1、V7.5 所有研究功能')
+PAGES = ['研究總覽','股票技術分析','股價迴歸預測','漲跌分類預測','新興型樣挖掘','CAEP 解釋器','模型效能比較','V7.5 穩定型樣與混合模型','V8.2 跨市場與五票共識','研究原理與公式']
+page = st.sidebar.radio('功能頁面', PAGES, key='research_page')
+# V8.2 使用已部署的展示模組，與舊版資料 ZIP、預測天數及特徵選擇獨立。
+if page == 'V8.2 跨市場與五票共識':
+    st.sidebar.caption('V8.2 不需上傳 ZIP；使用頁面內的股票及共識門檻選項。')
+    render_v82()
+    st.divider()
+    st.caption('V8.2｜歷史研究成果與互動示範，非即時模型推論。')
+    st.stop()
+
 st.title('台股趨勢預測與新興型樣挖掘')
-st.caption('大數據分析期末專題 · V7.5｜研究展示版（保留 V7.4.1） · Yahoo Finance / CAEP / Machine Learning')
-st.sidebar.header('研究控制台')
-st.sidebar.caption('V7.5 新功能可直接查看，不需上傳 ZIP。')
-upload = st.sidebar.file_uploader('完整 Colab 實驗結果 ZIP（選填）', type=['zip'], help='只在目前工作階段讀取，不寫入 GitHub。請勿上傳敏感資料。')
+st.caption('大數據分析期末專題 · V8.2｜完整整合研究展示版 · Yahoo Finance / CAEP / Machine Learning')
+st.sidebar.caption('以下選項適用於 V7.4.1／V7.5；V8.2 請選上方專屬頁面。')
+upload = st.sidebar.file_uploader('V7.4.1 完整 Colab 結果 ZIP（選填）', type=['zip'], help='只在目前工作階段讀取，不寫入 GitHub。請勿上傳敏感資料。')
 try:
     a=Archive(BytesIO(upload.getvalue()) if upload else ROOT/'research_summary.zip')
     status=a.js('status.json'); env=a.js('environment.json')
@@ -75,8 +87,7 @@ except Exception as e:
 full=bool(upload)
 fc=a.csv('all_future_classification.csv'); fr=a.csv('all_future_regression.csv')
 asof=str(fc.AsOf.max()) if fc is not None else '2026-12-07'
-st.info(f'資料模式：{"上傳完整實驗" if full else "內建研究統計"}｜預測基準日 {asof}｜歷史研究快照，非即時行情或投資建議。')
-page=st.sidebar.radio('功能頁面',['研究總覽','股票技術分析','股價迴歸預測','漲跌分類預測','新興型樣挖掘','CAEP 解釋器','模型效能比較','V7.5 穩定型樣與混合模型','研究原理與公式'])
+st.info(f'V7.4.1 資料模式：{"上傳完整實驗" if full else "內建研究統計"}｜預測基準日 {asof}｜歷史研究快照，非即時行情或投資建議。')
 t=st.sidebar.selectbox('股票',list(STOCKS),format_func=lambda v:f'{STOCKS[v]} ({v})')
 h=st.sidebar.radio('預測天數',[1,5],format_func=lambda x:f'{x} 個交易日後',horizontal=True)
 n=st.sidebar.radio('特徵數量',[8,14,19],horizontal=True)
@@ -85,17 +96,31 @@ cc=subset(cls,t,h,n); rr=subset(reg,t,h); ca=cc.loc[cc.Model=='CAEP'].iloc[0]
 st.sidebar.caption('上漲＝目標日收盤高於當日；非漲含平盤。')
 
 if page=='研究總覽':
+    st.subheader('V8.2｜最新歷史研究成果')
+    st.caption('第 2–4 折，三股合併，五票完全一致；組員提供之歷史結果，尚未重新訓練。')
+    k=st.columns(4)
+    for c,l,v in zip(k,['Accuracy','Balanced Accuracy','Coverage','核心特徵'],['71.53%','71.53%','57.07%','39 項']): c.metric(l,v)
+    latest=pd.DataFrame([('台積電',74.48,74.48,70.19),('鴻海',69.69,69.03,46.99),('聯發科',69.29,69.43,54.04)],columns=['股票','Accuracy','Balanced Accuracy','Coverage'])
+    fig82=px.bar(latest,x='股票',y=['Accuracy','Balanced Accuracy','Coverage'],barmode='group',title='各股票歷史實驗表現（%）',labels={'value':'百分比 (%)','variable':'指標'})
+    fig82.update_yaxes(range=[0,100]); figure(fig82)
+    st.caption('2,043 筆候選樣本中，1,166 筆有預測、834 筆正確、332 筆錯誤、877 筆拒絕預測。Accuracy 與 BA 僅在有預測的樣本計算。')
+    st.info('V8.2 使用下一交易日開盤前 08:45 的資訊，加入美股與累積隔夜報酬，透過 Stable CAEP、LR、HGB 與 ADR 訊號進行共識預測。請從左側「V8.2 跨市場與五票共識」查看詳細成果與互動示範。')
+    st.warning('V7.5 RF 與 V8.2 的資訊時點、樣本及覆蓋率不同，不能把 51.09% 與 71.53% 視為同條件模型改善。')
+    st.divider()
+    st.subheader('V7.4.1｜歷史分類及迴歸實驗規模')
     k=st.columns(4)
     for c,l,v in zip(k,['研究股票','分類評估','迴歸評估','預測期間'],[len(STOCKS),len(cls),len(reg),'1 / 5 日']): c.metric(l,v)
     st.subheader('研究歷程與核心問題')
-    st.info('初次使用：選擇左側股票、預測天數與特徵數。若要查看 V7.5 新模型，請直接選「V7.5 穩定型樣與混合模型」，不用上傳 ZIP。原 V7.4.1 詳細行情仍需要完整 Colab ZIP。')
-    st.markdown('V1 直接股價 → V2 報酬率迴歸 → V3 14 特徵 → V4 19 特徵 → V5 預測時間 → V6 模型比較 → V7 CAEP 新興型樣挖掘。')
+    st.info('選擇左側股票、預測天數與特徵數可查看舊版研究。V7.5 穩定型樣與 V8.2 共識成果均不需上傳 ZIP；V7.4.1 詳細行情及逐筆預測仍需完整 Colab 結果 ZIP。')
+    st.markdown('V1 直接股價 → V2 報酬率迴歸 → V3 14 特徵 → V4 19 特徵 → V5 預測時間 → V6 模型比較 → V7 CAEP 新興型樣挖掘 → V7.5 Stable CAEP 與混合模型 → V8.2 跨市場隔夜資訊與五票共識。')
+    with st.expander('各研究階段與預測目標'):
+        st.table(pd.DataFrame([('V1–V6','股價與報酬率迴歸、分類及技術指標'),('V7.1–V7.4.1','8／14／19 特徵、新興型樣、留出測試與模型比較'),('V7.5','穩定型樣、混合模型與四輪滾動驗證'),('V8.2','開盤前資訊、39 項核心特徵、四票／五票選擇性預測')],columns=['版本','研究內容']))
     st.write('研究目標：檢驗歷史行情是否存在可解釋、具有辨識力的型樣，而非宣稱 AI 一定能預測市場。')
     g=avg[avg.Horizon==h].copy(); g['BA (%)']=g.BalancedAccuracy*100; g['特徵']=g.Features.astype(str); g['模型']=g.Model.map(LABEL)
-    fig=px.bar(g,x='模型',y='BA (%)',color='特徵',barmode='group',title='三股等權平均平衡準確率'); fig.add_hline(y=50,line_dash='dash'); figure(fig)
-    st.subheader('CAEP 研究發現')
+    fig=px.bar(g,x='模型',y='BA (%)',color='特徵',barmode='group',title='V7.4.1｜三股等權平均平衡準確率'); fig.add_hline(y=50,line_dash='dash'); figure(fig)
+    st.subheader('V7.4.1｜CAEP 研究發現')
     ca_all=cls[cls.Model=='CAEP']; zero=int((ca_all.Rules==0).sum()); st.write(f'{len(ca_all)} 組 CAEP 實驗中，{zero} 組最終模型沒有型樣。多數類別基準為 50% 平衡準確率（測試集兩類均存在）；不能只看一般準確率。')
-    st.caption('所有模型以同一批 Colab 結果為準；測試結果排名不代表未來最優模型。')
+    st.caption('此區 V7.4.1 模型使用同一批 Colab 結果；測試結果排名不代表未來最優模型。')
     st.json({k:env.get(k) for k in ['python','pandas','numpy','sklearn','xgboost','auto_adjust','start','end_exclusive']},expanded=False)
 elif page=='股票技術分析':
     st.subheader(f'{STOCKS[t]}｜歷史行情')
@@ -225,6 +250,15 @@ else:
     st.write('ROC-AUC：以模型分數衡量正負類別的排序區分能力。Pattern Coverage：至少命中一條規則的樣本比例。')
     with st.expander('19 項特徵公式（C 收盤、V 成交量、I 大盤收盤）'):
         for name,(desc,f) in FEATURES.items(): st.write(f'{name}｜{desc}'); st.latex(f)
+    st.subheader('V7.5／V8.2 延伸研究公式')
+    st.write('型樣穩定性（Stability）：通過穩定性檢查的時間區段比例。')
+    st.latex(r'Stability_C(P)=K_{valid}/4')
+    st.latex(r'w_{stable}=supp_C(P)\frac{GR(P)}{1+GR(P)}\cdot Stability_C(P)')
+    st.write('累積隔夜對數報酬率：比較兩次資訊截點的最新可用海外收盤價格。')
+    st.latex(r'R_{overnight}=\ln(C_{latest}/C_{previous})')
+    st.write('預測覆蓋率（Prediction Coverage）：實際輸出分類結果的候選樣本比例，與型樣覆蓋率不同。')
+    st.latex(r'Coverage=\frac{N_{predicted}}{N_{total}}')
+    st.write('五票共識：全部投票一致才輸出上漲或非上漲，否則拒絕預測；四票共識為另一種門檻。分類指標僅對實際預測樣本計算。')
     st.markdown('**研究限制：** 未還原價格受公司行動影響；測試排名不代表未來最佳模型；CAEP 的零型樣或平手回退屬有效結果；未做顯著性檢定與交易成本回測。')
     st.write('參考：Dong et al. (1999), CAEP: Classification by Aggregating Emerging Patterns；scikit-learn、XGBoost、yfinance 官方文件。')
-st.divider(); st.caption('V7.5｜V7.4.1 固定 Colab 快照 + V7.5 探索性滾動驗證；僅供課程研究。')
+st.divider(); st.caption('V8.2 期末整合版｜V7.4.1 固定 Colab 快照 + V7.5 滾動驗證 + V8.2 歷史共識成果；僅供課程研究。')
